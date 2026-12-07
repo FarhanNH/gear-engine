@@ -47,6 +47,9 @@ type Config struct {
 	// Env: GEAR_RATE_LIMIT_WINDOW, default: 5m
 	RateLimitWindow time.Duration
 
+	LoginFailMax    int
+	LoginFailWindow time.Duration
+
 	// RedisAddr is the address of the shared Redis instance used for rate limiting.
 	// Env: GEAR_REDIS_ADDR, default: localhost:6379
 	RedisAddr string
@@ -62,6 +65,21 @@ type Config struct {
 	// SessionTTL is the default TTL for admin session tokens.
 	// Env: GEAR_SESSION_TTL, default: 12h
 	SessionTTL time.Duration
+
+	// TurnstileEnabled enables Cloudflare Turnstile verification on login.
+	// Env: GEAR_TURNSTILE_ENABLED, default: true
+	TurnstileEnabled bool
+
+	// TurnstileSecretFile is the path to the file containing the Turnstile secret key.
+	// Env: GEAR_TURNSTILE_SECRET_FILE
+	TurnstileSecretFile string
+
+	// TurnstileSecret is loaded from TurnstileSecretFile when TurnstileEnabled is true.
+	TurnstileSecret string
+
+	// TurnstileTimeout is the HTTP timeout for Cloudflare siteverify requests.
+	// Env: GEAR_TURNSTILE_TIMEOUT, default: 5s
+	TurnstileTimeout time.Duration
 }
 
 // Load reads configuration from environment variables and applies defaults.
@@ -126,6 +144,23 @@ func Load() (*Config, error) {
 		return nil, errors.New("GEAR_RATE_LIMIT_WINDOW must be at least 1us")
 	}
 
+	cfg.LoginFailMax = 5
+	if raw := getEnv("GEAR_LOGIN_FAIL_MAX", ""); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 {
+			return nil, errors.New("invalid GEAR_LOGIN_FAIL_MAX: must be a positive integer")
+		}
+		cfg.LoginFailMax = v
+	}
+	cfg.LoginFailWindow = 15 * time.Minute
+	if raw := getEnv("GEAR_LOGIN_FAIL_WINDOW", ""); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < time.Microsecond {
+			return nil, errors.New("invalid GEAR_LOGIN_FAIL_WINDOW: must be a duration of at least 1us")
+		}
+		cfg.LoginFailWindow = d
+	}
+
 	// GEAR_SESSION_TTL — optional duration, default 12h
 	if raw := getEnv("GEAR_SESSION_TTL", ""); raw != "" {
 		d, err := time.ParseDuration(raw)
@@ -135,6 +170,43 @@ func Load() (*Config, error) {
 		cfg.SessionTTL = d
 	} else {
 		cfg.SessionTTL = 12 * time.Hour
+	}
+
+	// GEAR_TURNSTILE_ENABLED — optional bool, default true
+	cfg.TurnstileEnabled = true
+	if raw := getEnv("GEAR_TURNSTILE_ENABLED", ""); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, errors.New("invalid GEAR_TURNSTILE_ENABLED: must be a boolean")
+		}
+		cfg.TurnstileEnabled = v
+	}
+
+	// GEAR_TURNSTILE_TIMEOUT — optional duration, default 5s
+	if raw := getEnv("GEAR_TURNSTILE_TIMEOUT", ""); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return nil, errors.New("invalid GEAR_TURNSTILE_TIMEOUT: must be a positive duration (e.g. 5s)")
+		}
+		cfg.TurnstileTimeout = d
+	} else {
+		cfg.TurnstileTimeout = 5 * time.Second
+	}
+
+	cfg.TurnstileSecretFile = getEnv("GEAR_TURNSTILE_SECRET_FILE", "")
+	if cfg.TurnstileEnabled {
+		if cfg.TurnstileSecretFile == "" {
+			return nil, errors.New("GEAR_TURNSTILE_SECRET_FILE is required when GEAR_TURNSTILE_ENABLED is true")
+		}
+		data, err := os.ReadFile(cfg.TurnstileSecretFile)
+		if err != nil {
+			return nil, errors.New("failed to read GEAR_TURNSTILE_SECRET_FILE")
+		}
+		secret := strings.TrimSpace(string(data))
+		if secret == "" {
+			return nil, errors.New("GEAR_TURNSTILE_SECRET_FILE is empty")
+		}
+		cfg.TurnstileSecret = secret
 	}
 
 	// Validation: TLS cert and key are required.

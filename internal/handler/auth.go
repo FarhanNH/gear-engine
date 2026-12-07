@@ -1,10 +1,14 @@
 package handler
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
+	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gear/engine/internal/crypto"
@@ -12,28 +16,42 @@ import (
 	"github.com/gear/engine/internal/service"
 )
 
+// Cost matches the hashes created by crypto.HashPassword.
+const dummyPasswordHash = "$2a$12$hFfXHQlfSEdTtfNV.aPHBuovhgCD6FhsHUBjJaWmT/CDn/vvvGiii"
+
 // AuthHandler menangani endpoint autentikasi admin.
 type AuthHandler struct {
-	db         *sql.DB
-	tokenSvc   service.TokenService
-	sessionTTL time.Duration
-	bcrypt     func(hash, password string) error
+	db            *sql.DB
+	tokenSvc      service.TokenService
+	sessionTTL    time.Duration
+	turnstile     TurnstileVerifier
+	bcrypt        func(hash, password string) error
+	loginFailures LoginFailureLimiter
 }
 
+type LoginFailureLimiter interface {
+	Reserve(context.Context, string) (string, int, error)
+	Release(context.Context, string, string) error
+}
+
+func (h *AuthHandler) SetLoginFailureLimiter(l LoginFailureLimiter) { h.loginFailures = l }
+
 // NewAuthHandler membuat instance baru AuthHandler.
-func NewAuthHandler(db *sql.DB, tokenSvc service.TokenService, sessionTTL time.Duration) *AuthHandler {
+func NewAuthHandler(db *sql.DB, tokenSvc service.TokenService, sessionTTL time.Duration, turnstile TurnstileVerifier) *AuthHandler {
 	return &AuthHandler{
 		db:         db,
 		tokenSvc:   tokenSvc,
 		sessionTTL: sessionTTL,
+		turnstile:  turnstile,
 		bcrypt:     crypto.VerifyPassword,
 	}
 }
 
 // loginRequest adalah body request untuk POST /v1/auth/login.
 type loginRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Username       string `json:"username"`
+	Password       string `json:"password"`
+	TurnstileToken string `json:"turnstile_token"`
 }
 
 // loginResponse adalah body response sukses dari POST /v1/auth/login.
@@ -61,6 +79,37 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var member string
+	if h.loginFailures != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		var retry int
+		var err error
+		member, retry, err = h.loginFailures.Reserve(ctx, req.Username)
+		cancel()
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "rate limiter unavailable")
+			return
+		}
+		if retry > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			writeError(w, http.StatusTooManyRequests, "too many requests")
+			return
+		}
+	}
+
+	// 2. Verifikasi Turnstile sebelum cek password (fail-closed).
+	if h.turnstile != nil {
+		remoteIP, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			remoteIP = r.RemoteAddr
+		}
+		ok, err := h.turnstile.Verify(r.Context(), req.TurnstileToken, remoteIP)
+		if err != nil || !ok {
+			writeAuthError(w)
+			return
+		}
+	}
+
 	// 2. Query password hash dari DB berdasarkan username.
 	// CATATAN: password dari req TIDAK pernah dilog di sini maupun di bawah.
 	var passwordHash string
@@ -70,7 +119,8 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	).Scan(&passwordHash)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			// Username tidak ditemukan — return 401 tanpa detail untuk mencegah user enumeration.
+			// Match bcrypt work even when the username does not exist.
+			_ = h.bcrypt(dummyPasswordHash, req.Password)
 			writeAuthError(w)
 			return
 		}
@@ -79,17 +129,32 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. Verifikasi password menggunakan bcrypt.
-	// Return 401 dengan pesan yang sama jika tidak cocok (mencegah timing/enumeration attack).
+	// Return 401 dengan pesan yang sama jika tidak cocok.
 	if err := h.bcrypt(passwordHash, req.Password); err != nil {
 		writeAuthError(w)
 		return
 	}
 
 	// 4. Buat session token.
-	plaintext, _, err := h.tokenSvc.Create(r.Context(), "admin-session", h.sessionTTL)
+	plaintext, tokenID, err := h.tokenSvc.Create(r.Context(), "admin-session", h.sessionTTL)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
+	}
+
+	if h.loginFailures != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+		err := h.loginFailures.Release(ctx, req.Username, member)
+		cancel()
+		if err != nil {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+			if err := h.tokenSvc.Revoke(ctx, tokenID); err != nil {
+				log.Printf("ERROR: failed to revoke undisclosed session token id=%d after limiter release failure", tokenID)
+			}
+			cancel()
+			writeError(w, http.StatusServiceUnavailable, "rate limiter unavailable")
+			return
+		}
 	}
 
 	// 5. Return token + expires_at.
